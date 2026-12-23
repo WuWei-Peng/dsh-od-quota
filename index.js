@@ -331,6 +331,27 @@ async function requestOnce(url, options) {
 const textOf = (value) => (typeof value === 'string' && value.length > 0 ? value : undefined)
 
 /**
+ * Keep only enough of an account address to identify the account.
+ *
+ * The full address is useful to the sign-in response and nothing else: every
+ * persisted snapshot and every rendered surface only needs this masked label.
+ * Masking is idempotent, so a value written by either side can be fed back in.
+ * @param value - account email
+ * @returns masked label, or undefined when there is no address
+ */
+export function maskEmail(value) {
+  const email = textOf(value)
+  if (email === undefined) return undefined
+  if (email.includes('•••')) return email
+  const at = email.lastIndexOf('@')
+  if (at <= 0 || at === email.length - 1) return '•••'
+  const local = email.slice(0, at)
+  const head = local.slice(0, Math.min(3, Math.max(1, local.length - 2)))
+  const tail = local.length >= 5 ? local.slice(-2) : ''
+  return head + '•••' + tail + email.slice(at)
+}
+
+/**
  * Remaining percentage of one window, from the exact credit strings.
  *
  * Derived from `remaining / limit` rather than `100 - used/limit` so a window
@@ -375,8 +396,8 @@ function httpFailure(status, body) {
  * @returns the reading, or a snapshot carrying `error`.
  */
 async function readQuota(key, workspaceId, logger) {
-  const asOf = new Date().toISOString()
-  const fail = (error) => ({ status: 'error', asOf, windows: [], error })
+  const startedAt = new Date().toISOString()
+  const fail = (error) => ({ status: 'error', error })
 
   let workspace = workspaceId.trim()
   if (workspace.length === 0) {
@@ -454,9 +475,12 @@ async function readQuota(key, workspaceId, logger) {
   }
   if (creditsPerUsd === undefined) creditsPerUsd = FALLBACK_CREDITS_PER_USD
 
+  const completedAt = new Date().toISOString()
   return {
     status: 'ok',
-    asOf,
+    asOf: completedAt,
+    checkedAt: completedAt,
+    startedAt,
     ...(typeof preflight.body?.generatedAt === 'string' ? { generatedAt: preflight.body.generatedAt } : {}),
     workspace,
     tier,
@@ -504,6 +528,46 @@ export function apply(ctx, raw) {
     settingsCtx.effect(() => settings.configure({ auto: false }, ctx.fiber))
   })
 
+  /**
+   * Optional HMR service and a way out of a reload's inherited transaction.
+   *
+   * DSH reloads profile plugins inside `hmr.runExclusive(...)`, which uses an
+   * AsyncLocalStorage transaction. Timers created by the reloaded instance
+   * inherit that store after the transaction settles. When one of those timers
+   * later calls `settings.update`, the settings editor enters HMR again and is
+   * rejected with "HMR transactions cannot be nested". Reads keep working,
+   * but every automatic and manual publish fails until the next clean-context
+   * event (for example a fresh sign-in) accidentally wakes one up.
+   *
+   * The store belongs to the HMR service. Leave it only while the settings
+   * write enters its own transaction; outside a reload `getStore()` is empty
+   * and this is a plain call. Feature-detect the private store because other
+   * DSH versions or profiles may not expose HMR.
+   */
+  let hmr
+  ctx.inject(['hmr'], (scoped) => {
+    hmr = scoped.hmr
+    scoped.effect(() => () => {
+      if (hmr === scoped.hmr) hmr = undefined
+    })
+  })
+
+  /** Run a settings write without inheriting an HMR transaction from its timer. */
+  const outsideHmr = (run) => {
+    let store
+    let active
+    try {
+      store = hmr?.executing
+      active = typeof store?.getStore === 'function' ? store.getStore() : undefined
+    } catch {
+      return run()
+    }
+    if ((active === true || active?.active === true) && typeof store?.exit === 'function') {
+      return store.exit(run)
+    }
+    return run()
+  }
+
   // --- publishing ----------------------------------------------------------
   /**
    * Write one serialized field into this entry.
@@ -535,7 +599,7 @@ export function apply(ctx, raw) {
       if (row.value !== undefined && row.value[field] === json) return true
       try {
         await withDeadline(
-          settings.update(ENTRY_ID, { [field]: json }, row.revision),
+          outsideHmr(() => settings.update(ENTRY_ID, { [field]: json }, row.revision)),
           PUBLISH_TIMEOUT_MS,
           `settings.update(${field})`,
         )
@@ -545,7 +609,7 @@ export function apply(ctx, raw) {
           await sleep(PUBLISH_RETRY_MS * (attempt + 1))
           continue
         }
-        log(`could not publish ${field} (${String(error)})`)
+        ctx.logger.warn(`od-quota: could not publish ${field} (${String(error)})`)
         return false
       }
     }
@@ -592,8 +656,30 @@ export function apply(ctx, raw) {
   let disposed = false
   /** Email the last successful sign-in reported. */
   let signedInEmail
+  /** Whether the persisted login label still contains the pre-mask address. */
+  let needsLoginMask = false
+  /** A persisted pending sign-in left by a restart is cleared once a key works. */
+  let pendingLoginAtStart = false
   /** A rejected key must not restart the sign-in every minute. */
   let loginCooldownUntil = 0
+
+  // A reload starts with no in-memory sign-in result. Remember the label from
+  // the last persisted sign-in so successful reads keep showing the account
+  // and migrate any legacy unmasked label without another browser login.
+  try {
+    const rawLogin = typeof raw?.loginJson?.get === 'function' ? raw.loginJson.get() : raw?.loginJson
+    if (typeof rawLogin === 'string' && rawLogin.length > 0) {
+      const rememberedLogin = JSON.parse(rawLogin)
+      const remembered = textOf(rememberedLogin?.email)
+      pendingLoginAtStart = rememberedLogin.status === 'pending'
+      if (remembered !== undefined) {
+        signedInEmail = remembered
+        needsLoginMask = rememberedLogin.status === 'ok' && maskEmail(remembered) !== remembered
+      }
+    }
+  } catch {
+    // Legacy state can be malformed or absent; the next sign-in will restore it.
+  }
 
   /**
    * Build the snapshot to publish for one read outcome.
@@ -602,22 +688,31 @@ export function apply(ctx, raw) {
    * turn "the network blipped" into "you are signed out", which is a different
    * and much more alarming claim.
    * @param outcome - the fresh reading, or an error row.
+   * @param requestNonce - the refresh nonce this attempt observed.
    * @returns the snapshot to publish.
    */
-  const snapshotOf = (outcome) => {
-    const asOf = new Date().toISOString()
+  const snapshotOf = (outcome, requestNonce) => {
+    const checkedAt = new Date().toISOString()
+    const receipt = textOf(requestNonce) === undefined ? {} : { requestNonce }
+    const account = signedInEmail === undefined ? {} : { email: maskEmail(signedInEmail) }
     if (outcome.status === 'ok') {
-      lastGood = { ...outcome, ...(signedInEmail === undefined ? {} : { email: signedInEmail }) }
+      lastGood = { ...outcome, ...account, ...receipt }
       return lastGood
     }
-    if (lastGood === undefined) return { status: 'error', asOf, windows: [], error: outcome.error }
+    if (lastGood === undefined) {
+      return { status: 'error', asOf: checkedAt, checkedAt, windows: [], error: outcome.error, ...receipt }
+    }
     return {
       ...lastGood,
       status: 'stale',
-      asOf,
+      // asOf is the last successful read. A failure only moves checkedAt;
+      // otherwise old numbers would suddenly appear to have just been read.
       staleSince: lastGood.asOf,
-      ...(signedInEmail === undefined ? {} : { email: signedInEmail }),
+      failedAt: checkedAt,
+      checkedAt,
+      ...account,
       error: outcome.error,
+      ...receipt,
     }
   }
 
@@ -648,11 +743,20 @@ export function apply(ctx, raw) {
 
   /** The credential service, captured from the context that declared it. */
   let credentialsService
+  let markCredentialsReady
+  const credentialsReady = new Promise((resolve) => { markCredentialsReady = resolve })
   const credentialsOf = () => credentialsService ?? ctx.get('credentials')
 
   /** Read the key from the credential service, falling back to the process env. */
   const resolveKey = async (ref) => {
-    const credentials = credentialsOf()
+    let credentials = credentialsOf()
+    if (credentials === undefined) {
+      // The first 1.5s read can beat the asynchronously mounted credentials
+      // child on a cold start. Publishing "unconfigured" then would start a
+      // bogus device sign-in even though the stored key is about to arrive.
+      await Promise.race([credentialsReady, sleep(5_000)])
+      credentials = credentialsOf()
+    }
     if (credentials !== undefined) {
       try {
         const hit = await credentials.resolve(ref)
@@ -684,6 +788,7 @@ export function apply(ctx, raw) {
       lastReadStartedAt = Date.now()
       const config = current()
       if (!config.enabled) return
+      const requestNonce = config.refreshNonce
       const key = await resolveKey(config.keyRef)
       if (key === undefined) {
         // Signed out. Publish that fact instead of leaving the last reading on
@@ -691,7 +796,15 @@ export function apply(ctx, raw) {
         // verify, and the header meter has to disappear with the credential.
         lastGood = undefined
         lastPublished = ''
-        await publishReading({ status: 'unconfigured', asOf: new Date().toISOString(), windows: [] })
+        const checkedAt = new Date().toISOString()
+        await publishReading({
+          status: 'unconfigured',
+          asOf: checkedAt,
+          checkedAt,
+          startedAt: checkedAt,
+          windows: [],
+          ...(textOf(requestNonce) === undefined ? {} : { requestNonce }),
+        })
         // Not awaited: a sign-in waits for a human for up to ten minutes, and
         // blocking the read loop on it would freeze every later refresh.
         void ensureLogin()
@@ -699,7 +812,13 @@ export function apply(ctx, raw) {
       }
       try {
         const snapshot = await readQuota(key, config.workspaceId, ctx.logger)
-        await publishReading(snapshotOf(snapshot))
+        await publishReading(snapshotOf(snapshot, requestNonce))
+        if (snapshot.status === 'ok' && (needsLoginMask || pendingLoginAtStart)) {
+          await publishLogin({
+            status: 'ok',
+            ...(signedInEmail === undefined ? {} : { email: signedInEmail }),
+          })
+        }
         if (snapshot.status === 'error' && snapshot.error?.kind === 'unauthorized'
           && Date.now() >= loginCooldownUntil) {
           // The stored key no longer works. Offer a fresh sign-in, but at most
@@ -712,7 +831,7 @@ export function apply(ctx, raw) {
         await publishReading(snapshotOf({
           status: 'error',
           error: failureOf('network', `无法连接 OpenDesign：${error instanceof Error ? error.message : String(error)}`),
-        }))
+        }, requestNonce))
       }
     })()
     // Only clear the slot this read owns: an abandoned read must not wipe out
@@ -726,7 +845,15 @@ export function apply(ctx, raw) {
 
   // --- device authorization ------------------------------------------------
   /** Publish one sign-in state for the page to render. */
-  const publishLogin = (state) => publish('loginJson', JSON.stringify(state))
+  const publishLogin = async (state) => {
+    const safeState = typeof state?.email === 'string' ? { ...state, email: maskEmail(state.email) } : state
+    const accepted = await publish('loginJson', JSON.stringify(safeState))
+    if (accepted) {
+      needsLoginMask = false
+      pendingLoginAtStart = false
+    }
+    return accepted
+  }
 
   /**
    * Wait for the browser approval and exchange it for the account's keys.
@@ -886,11 +1013,11 @@ export function apply(ctx, raw) {
   let lastEnabled = current().enabled
 
   ctx.effect(() => {
-    const tick = setInterval(() => {
+    const tick = setInterval(() => outsideHmr(() => {
       const config = current()
       if (config.enabled && config.autoRefresh) void refresh()
-    }, QUOTA_POLL_MS)
-    const watch = setInterval(() => {
+    }), QUOTA_POLL_MS)
+    const watch = setInterval(() => outsideHmr(() => {
       const config = current()
       const forced = config.refreshNonce !== lastNonce
       const restarted = config.loginNonce !== lastLoginNonce
@@ -921,14 +1048,14 @@ export function apply(ctx, raw) {
         lastPublished = ''
         void refresh()
       }
-    }, CONFIG_WATCH_MS)
+    }), CONFIG_WATCH_MS)
     // The watchdog repairs what a timer cannot promise. It looks at the clock,
     // so a tick that never fired, an event loop that stalled past a whole
     // interval, or a write the settings editor refused all end the same way:
     // the next pass notices the gap and reads again. A refused publish is
     // retried from the snapshot it left behind, not by reading the vendor API
     // a second time.
-    const watchdog = setInterval(() => {
+    const watchdog = setInterval(() => outsideHmr(() => {
       const config = current()
       if (!config.enabled) return
       // A read that outlived its own deadline several times over is abandoned,
@@ -957,7 +1084,7 @@ export function apply(ctx, raw) {
         lastReadStartedAt = Date.now()
         void refresh()
       }
-    }, WATCHDOG_MS)
+    }), WATCHDOG_MS)
     return () => {
       clearInterval(tick)
       clearInterval(watch)
@@ -969,14 +1096,18 @@ export function apply(ctx, raw) {
   // without waiting for the next poll.
   ctx.inject(['credentials'], (credentialsCtx) => {
     credentialsService = credentialsCtx.credentials
-    credentialsCtx.effect(() => credentialsCtx.on('credentials/reference-updated', (ref) => {
+    if (typeof markCredentialsReady === 'function') {
+      markCredentialsReady()
+      markCredentialsReady = undefined
+    }
+    credentialsCtx.effect(() => credentialsCtx.on('credentials/reference-updated', (ref) => outsideHmr(() => {
       if (ref === current().keyRef) {
         lastPublished = ''
         lastGood = undefined
         loginCooldownUntil = 0
         void refresh()
       }
-    }))
+    })))
   })
 
   ctx.effect(() => () => { disposed = true })
@@ -984,7 +1115,7 @@ export function apply(ctx, raw) {
   // First read happens after one tick so the settings row exists; an account
   // with no stored key starts the browser sign-in instead of showing nothing.
   ctx.effect(() => {
-    const initial = setTimeout(() => { void refresh() }, 1_500)
+    const initial = setTimeout(() => outsideHmr(() => { void refresh() }), 1_500)
     return () => clearTimeout(initial)
   })
 }

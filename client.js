@@ -76,6 +76,14 @@ window.__ModuleLoader__.load({
     const METER_FULL_AT = 148
     const METER_COMPACT_AT = 104
     const METER_MINI_AT = 64
+    /** Width a level must gain before expanding; prevents edge flicker. */
+    const METER_HYSTERESIS_PX = 6
+    /** A missed poll is worth flagging before the host-stalled emergency copy. */
+    const FRESH_WARN_MS = 90_000
+    const HOST_STALLED_MS = 3 * 60_000
+    /** Soft and hard waits for a manual refresh's matching receipt. */
+    const REFRESH_SOFT_MS = 4_000
+    const REFRESH_HARD_MS = 12_000
 
     // --- copy ---------------------------------------------------------------
     //
@@ -95,6 +103,7 @@ window.__ModuleLoader__.load({
             + ' · 读取于 ' + at
             + (stale ? '（刷新失败，数据可能过期）' : ''),
           hostStalled: '宿主可能没有在轮询',
+          delayed: '数据可能稍旧，正在等待下一轮',
           aria: (summary, at, stale) =>
             'OpenDesign 额度：' + summary + '，读取于 ' + at
             + (stale ? '（数据可能过期）' : '')
@@ -124,10 +133,12 @@ window.__ModuleLoader__.load({
           refreshRejected: '这次刷新请求没有送达（配置被并发修改），请再点一下',
           staleHint: '数据可能过期',
           hostStalled: (m) => '宿主已 ' + m + ' 分钟没有更新读数：自动轮询可能停了，重启 dsh web 后恢复。',
+          delayed: '超过 90 秒没有更新读数，正在等待下一轮；若持续不更新，会自动提示宿主轮询状态。',
         },
         status: {
           connected: '已连接',
           stale: '数据已过期',
+          delayed: '已连接 · 数据待更新',
         },
         signIn: {
           title: '连接 OpenDesign',
@@ -196,6 +207,7 @@ window.__ModuleLoader__.load({
             + ' · read at ' + at
             + (stale ? ' (refresh failed; data may be stale)' : ''),
           hostStalled: 'host may not be polling',
+          delayed: 'data may be a little old; waiting for the next read',
           aria: (summary, at, stale) =>
             'OpenDesign quota: ' + summary + ', read at ' + at
             + (stale ? ' (data may be stale)' : '')
@@ -225,10 +237,12 @@ window.__ModuleLoader__.load({
           refreshRejected: 'The refresh request did not land (the config changed concurrently). Please click again.',
           staleHint: 'Data may be stale',
           hostStalled: (m) => 'The host has not refreshed for ' + m + ' minutes: polling may have stopped. Restart dsh web to resume.',
+          delayed: 'No update for more than 90 seconds; waiting for the next read. A persistent miss will flag the host poll state automatically.',
         },
         status: {
           connected: 'Connected',
           stale: 'Data is stale',
+          delayed: 'Connected · awaiting fresh data',
         },
         signIn: {
           title: 'Connect OpenDesign',
@@ -402,6 +416,18 @@ window.__ModuleLoader__.load({
     /** Percentage text, `—` when a window did not report one. */
     function pctText(remaining) {
       return remaining === null || remaining === undefined ? '—' : remaining + '%'
+    }
+
+    /** Keep an account label identifiable without exposing the full address. */
+    function maskEmail(value) {
+      if (typeof value !== 'string' || value.length === 0) return undefined
+      if (value.includes('•••')) return value
+      const at = value.lastIndexOf('@')
+      if (at <= 0 || at === value.length - 1) return '•••'
+      const local = value.slice(0, at)
+      const head = local.slice(0, Math.min(3, Math.max(1, local.length - 2)))
+      const tail = local.length >= 5 ? local.slice(-2) : ''
+      return head + '•••' + tail + value.slice(at)
     }
 
     /** Worst window of a reading, used for the meter's dot and mini readout. */
@@ -629,7 +655,7 @@ window.__ModuleLoader__.load({
       const alive = useRef(true)
       useEffect(() => () => {
         alive.current = false
-        if (timer.current !== undefined) clearTimeout(timer.current)
+        if (timer.current !== undefined) clearInterval(timer.current)
       }, [])
       const run = useCallback(async () => {
         if (busy) return
@@ -637,11 +663,16 @@ window.__ModuleLoader__.load({
         setNote(undefined)
         let delivered = false
         let failure
+        let requestNonce
         try {
-          delivered = (await send()) !== false
+          let result = await send()
+          delivered = result !== false
+          if (delivered && typeof result === 'string') requestNonce = result
           if (!delivered) {
             await sleep(350)
-            delivered = (await send()) !== false
+            result = await send()
+            delivered = result !== false
+            if (delivered && typeof result === 'string') requestNonce = result
           }
         } catch (problem) {
           failure = messageOf(problem)
@@ -651,14 +682,45 @@ window.__ModuleLoader__.load({
           setBusy(false)
           return
         }
-        const before = parseJson(form.getSnapshot().value?.quotaJson)?.asOf
+        const readingOf = () => parseJson(form.getSnapshot().value?.quotaJson)
+        const before = readingOf()?.asOf
+        const startedAt = Date.now()
+        let finished = false
+        if (timer.current !== undefined) {
+          clearInterval(timer.current)
+          timer.current = undefined
+        }
+        const finish = (message) => {
+          if (finished || !alive.current) return
+          finished = true
+          if (timer.current !== undefined) {
+            clearInterval(timer.current)
+            timer.current = undefined
+          }
+          setNote(message)
+          setBusy(false)
+        }
         setNote(t.page.refreshPending)
-        timer.current = setTimeout(() => {
-          if (!alive.current) return
-          const after = parseJson(form.getSnapshot().value?.quotaJson)?.asOf
-          setNote(after === before ? t.page.refreshStuck : t.page.refreshed)
-        }, 4000)
-        setBusy(false)
+        const check = () => {
+          if (finished || !alive.current) return
+          const after = readingOf()
+          const hasReceipt = after !== undefined && Object.prototype.hasOwnProperty.call(after, 'requestNonce')
+          const matched = requestNonce === undefined || !hasReceipt || after?.requestNonce === requestNonce
+          if (after !== undefined && after.asOf !== before && matched) {
+            finish(t.page.refreshed)
+            return
+          }
+          const elapsed = Date.now() - startedAt
+          if (elapsed >= REFRESH_HARD_MS) {
+            finish(t.page.refreshStuck)
+            return
+          }
+          // Data arriving just after the soft deadline still changes the note
+          // to "Refreshed" — the message must describe the final outcome.
+          if (elapsed >= REFRESH_SOFT_MS && matched) setNote(t.page.refreshStuck)
+        }
+        timer.current = setInterval(check, 200)
+        check()
       }, [busy, form, send])
       return { busy, note, run }
     }
@@ -744,14 +806,21 @@ window.__ModuleLoader__.load({
      */
     function useHeaderFit() {
       const [node, setNode] = useState(null)
-      const [max, setMax] = useState(undefined)
+      const levelRef = useRef('full')
+      const [fit, setFit] = useState({ available: undefined, level: 'full' })
       const ref = useCallback((element) => setNode(element), [])
       useLayoutEffect(() => {
         if (node === null) return undefined
         let frame = 0
         const measure = () => {
           const result = measureAvailable(node)
-          setMax((previous) => (previous === result ? previous : result))
+          const level = meterLevel(result, levelRef.current)
+          levelRef.current = level
+          setFit((previous) => (
+            previous.available === result && previous.level === level
+              ? previous
+              : { available: result, level }
+          ))
         }
         const schedule = () => {
           if (frame !== 0) return
@@ -785,15 +854,45 @@ window.__ModuleLoader__.load({
           observer.disconnect()
         }
       }, [node])
-      return [ref, max]
+      return [ref, fit.available, fit.level]
     }
 
-    /** Widest level that fits the measured space. */
-    function meterLevel(available) {
+    /**
+     * Widest level that fits the measured space, with a little hysteresis.
+     *
+     * A level is easy to enter but only gives way after the space drops below
+     * its exit threshold. Without that gap, a scrollbar or a changing sibling
+     * chip can make the meter bounce between full and compact forever.
+     */
+    function meterLevel(available, previous) {
       if (available === undefined) return 'full'
-      if (available >= METER_FULL_AT) return 'full'
-      if (available >= METER_COMPACT_AT) return 'compact'
-      if (available >= METER_MINI_AT) return 'mini'
+      const fullEnter = METER_FULL_AT + METER_HYSTERESIS_PX
+      const fullHold = METER_FULL_AT - METER_HYSTERESIS_PX
+      const compactEnter = METER_COMPACT_AT + METER_HYSTERESIS_PX
+      const compactHold = METER_COMPACT_AT - METER_HYSTERESIS_PX
+      const miniEnter = METER_MINI_AT + METER_HYSTERESIS_PX
+      const miniHold = METER_MINI_AT - METER_HYSTERESIS_PX
+      if (previous === 'full') {
+        if (available >= fullHold) return 'full'
+        if (available >= compactHold) return 'compact'
+        if (available >= miniHold) return 'mini'
+        return 'hidden'
+      }
+      if (previous === 'compact') {
+        if (available >= fullEnter) return 'full'
+        if (available >= compactHold) return 'compact'
+        if (available >= miniHold) return 'mini'
+        return 'hidden'
+      }
+      if (previous === 'mini') {
+        if (available >= fullEnter) return 'full'
+        if (available >= compactEnter) return 'compact'
+        if (available >= miniHold) return 'mini'
+        return 'hidden'
+      }
+      if (available >= fullEnter) return 'full'
+      if (available >= compactEnter) return 'compact'
+      if (available >= miniEnter) return 'mini'
       return 'hidden'
     }
 
@@ -868,7 +967,8 @@ window.__ModuleLoader__.load({
     function MeterBody(props) {
       const snapshot = useForm(props.form)
       const t = useCopy()
-      const [setRoot, available] = useHeaderFit()
+      const now = useNow(30_000)
+      const [setRoot, available, level] = useHeaderFit()
       const value = snapshot.value instanceof Object ? snapshot.value : {}
       const enabled = value.enabled !== false
       const quota = parseJson(value.quotaJson)
@@ -880,17 +980,20 @@ window.__ModuleLoader__.load({
         && windows.length > 0
       if (!usable) return null
 
-      const level = meterLevel(available)
       const stale = quota.status !== 'ok'
       const worst = worstOf(windows)
       const worstPct = worst === undefined ? undefined : worst.percentRemaining
       const tier = typeof quota.tier === 'string' ? cap(quota.tier) : ''
       const summary = summaryOf(windows)
       const at = clockOf(quota.asOf)
-      const age = Date.now() - Date.parse(quota.asOf)
-      const stalled = Number.isFinite(age) && age > 3 * 60_000
-      const title = t.meter.title(tier, summary, at, stale) + (stalled ? ' · ' + t.meter.hostStalled : '')
-      const aria = t.meter.aria(summary, at, stale)
+      const age = now - Date.parse(quota.asOf)
+      const watchAge = enabled && value.autoRefresh !== false && Number.isFinite(age)
+      const delayed = !stale && watchAge && age > FRESH_WARN_MS
+      const stalled = watchAge && age > HOST_STALLED_MS
+      const title = t.meter.title(tier, summary, at, stale)
+        + (delayed && !stalled ? ' · ' + t.meter.delayed : '')
+        + (stalled ? ' · ' + t.meter.hostStalled : '')
+      const aria = t.meter.aria(summary, at, stale) + (delayed ? ' ' + t.meter.delayed : '')
       const compact = level === 'compact'
       const mini = level === 'mini'
       const hidden = level === 'hidden'
@@ -906,7 +1009,7 @@ window.__ModuleLoader__.load({
           'aria-label': aria,
           title,
           onClick: props.onOpen,
-          style: hidden ? { display: 'none' } : { opacity: stale ? 0.6 : 1 },
+          style: hidden ? { display: 'none' } : { opacity: stale || delayed ? 0.6 : 1 },
         },
           tier !== '' && !compact && !mini
             ? h('span', { key: 'tier', className: 'odq-tier' }, tier)
@@ -962,11 +1065,11 @@ window.__ModuleLoader__.load({
       const t = useCopy()
       const quota = props.quota
       const parts = [
-        typeof quota.email === 'string' && quota.email.length > 0 ? quota.email : undefined,
+        typeof quota.email === 'string' && quota.email.length > 0 ? maskEmail(quota.email) : undefined,
         typeof quota.tier === 'string' && quota.tier.length > 0 ? 'Design Plan ' + cap(quota.tier) : undefined,
       ].filter(Boolean)
       const color = props.fresh ? T.ok : T.warn
-      const label = props.fresh ? t.status.connected : t.status.stale
+      const label = props.fresh ? t.status.connected : props.delayed ? t.status.delayed : t.status.stale
       return h('div', { className: 'odq-status' },
         h('span', { className: 'odq-dot', style: { background: color } }),
         h('span', { className: 'odq-status-title' }, label),
@@ -1230,11 +1333,16 @@ window.__ModuleLoader__.load({
       const scanning = quota === undefined && login === undefined
       const failure = quota === undefined ? undefined : quota.error
       const age = quota === undefined ? Number.NaN : now - Date.parse(quota.asOf)
-      const hostStalled = enabled
+      const watchingAge = enabled
         && hasNumbers
         && value.autoRefresh !== false
         && Number.isFinite(age)
-        && age > 3 * 60_000
+      const delayed = fresh && watchingAge && age > FRESH_WARN_MS
+      const hostStalled = watchingAge && age > HOST_STALLED_MS
+      const healthy = fresh && !delayed
+      const freshnessNotice = hostStalled
+        ? t.page.hostStalled(Math.floor(age / 60000))
+        : delayed ? t.page.delayed : undefined
       const { busy, note, run } = useRefresh(form, props.onRefresh)
       const [reLoginBusy, setReLoginBusy] = useState(false)
       const [reLoginError, setReLoginError] = useState(undefined)
@@ -1282,14 +1390,14 @@ window.__ModuleLoader__.load({
         })
       } else {
         content = h(React.Fragment, null,
-          h(StatusLine, { quota, fresh, failure }),
+          h(StatusLine, { quota, fresh: healthy, delayed, failure }),
           h('div', { className: 'odq-grid' },
             windows.map((window) => h(WindowCard, {
               key: window.durationSeconds,
               window,
               rate: quota.creditsPerUsd,
               now,
-              fresh,
+              fresh: healthy,
             }))),
           quota.wallet === undefined ? null : h(WalletCard, { wallet: quota.wallet }),
           h('div', { className: 'odq-footer' },
@@ -1315,8 +1423,8 @@ window.__ModuleLoader__.load({
           : h('div', { className: 'odq-alert odq-alert-warn' },
             h('span', { style: { flex: 1 } }, t.page.disabled),
             h(Button, { onClick: () => void write('enabled', true) }, t.page.enable)),
-        hostStalled
-          ? h('div', { className: 'odq-alert odq-alert-warn' }, t.page.hostStalled(Math.floor(age / 60000)))
+        freshnessNotice !== undefined
+          ? h('div', { className: 'odq-alert odq-alert-warn' }, freshnessNotice)
           : null,
         content,
         note === undefined ? null : h('div', { className: 'odq-note' }, note),
@@ -1352,11 +1460,16 @@ window.__ModuleLoader__.load({
       const fresh = hasNumbers && quota.status === 'ok'
       const failure = quota === undefined ? undefined : quota.error
       const age = quota === undefined ? Number.NaN : now - Date.parse(quota.asOf)
-      const hostStalled = enabled
+      const watchingAge = enabled
         && hasNumbers
         && autoRefresh
         && Number.isFinite(age)
-        && age > 3 * 60_000
+      const delayed = fresh && watchingAge && age > FRESH_WARN_MS
+      const hostStalled = watchingAge && age > HOST_STALLED_MS
+      const healthy = fresh && !delayed
+      const freshnessNotice = hostStalled
+        ? t.page.hostStalled(Math.floor(age / 60000))
+        : delayed ? t.page.delayed : undefined
       const keyRef = typeof value.keyRef === 'string' && value.keyRef.length > 0 ? value.keyRef : DEFAULT_KEY_REF
       const { busy, note, run } = useRefresh(form, props.onRefresh)
       const [reLoginBusy, setReLoginBusy] = useState(false)
@@ -1387,7 +1500,7 @@ window.__ModuleLoader__.load({
 
       const summary = hasNumbers
         ? h('div', { className: 'odq-card odq-fade' },
-          h(StatusLine, { quota, fresh, failure }),
+          h(StatusLine, { quota, fresh: healthy, delayed, failure }),
           h('div', { className: 'odq-mini-list' },
             windows.map((window) => h(MiniWindow, {
               key: window.durationSeconds,
@@ -1396,8 +1509,8 @@ window.__ModuleLoader__.load({
           failure === undefined || fresh
             ? null
             : h('div', { className: 'odq-note' }, failure.message),
-          hostStalled
-            ? h('div', { className: 'odq-alert odq-alert-warn' }, t.page.hostStalled(Math.floor(age / 60000)))
+          freshnessNotice !== undefined
+            ? h('div', { className: 'odq-alert odq-alert-warn' }, freshnessNotice)
             : null,
           h('div', { className: 'odq-summary-actions' },
             h(Button, { onClick: () => void run(), disabled: busy }, busy ? t.page.refreshing : t.page.refresh),
@@ -1561,7 +1674,11 @@ window.__ModuleLoader__.load({
            * Ask the Host for one immediate read through the entry's nonce.
            * @returns whether the write was accepted.
            */
-          const refresh = () => form.set('refreshNonce', nextRefreshNonce())
+          const refresh = async () => {
+            const nonce = nextRefreshNonce()
+            const accepted = await form.set('refreshNonce', nonce)
+            return accepted === false ? false : nonce
+          }
 
           /**
            * Ask the Host for a brand-new device code.

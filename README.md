@@ -18,6 +18,15 @@ OpenDesign subscription quota inside DSH. Three surfaces read the same reading:
 
 The bars are coloured by remaining percentage (green = plenty, amber = watch, red = nearly dry); stale data is dimmed and explained in the tooltip.
 
+## Reliability and polish in 0.1.10
+
+- `asOf` is the successful read completion time. Failures keep the last successful time and record `checkedAt`/`failedAt` separately, so old data never looks freshly read. More than 90 seconds without an update shows an awaiting-fresh-data state; three minutes escalates to the host-polling warning.
+- Manual refresh carries a `requestNonce` and only accepts the matching new reading. A slow response can still turn the note into “Refreshed” within the 12-second window, and an unrelated automatic tick can no longer be mistaken for success.
+- Account email addresses are masked on every plugin surface; persisted `quotaJson`/`loginJson` store only the masked label. Legacy full addresses are migrated after the next successful read.
+- The header meter uses 6px hysteresis between adjacent levels to avoid flicker at the breakpoint.
+- Host timer callbacks explicitly leave the DSH reload transaction context they inherit. This fixes the `0.3.0-rc.4` failure where readings succeeded after reinstall but `settings.update` was rejected with `HMR transactions cannot be nested`.
+- The first cold-start read waits for the asynchronously mounted credential service, so a stored key that is about to arrive is not misreported as unconfigured with a spurious sign-in card.
+
 ## What it reads
 
 OpenDesign cloud has two planes; quota lives on the control plane:
